@@ -1,5 +1,6 @@
 import os
 import html
+import subprocess
 import urllib.parse
 from datetime import datetime
 
@@ -307,6 +308,77 @@ TEMPLATE = """<!DOCTYPE html>
 </html>
 """
 
+def get_git_commit_times(base_dir):
+    """
+    如果 base_dir 位于 Git 仓库中，返回一个字典：
+    { 绝对路径(标准化): 最近一次 git 提交的 Unix 时间戳 }
+    包含文件和文件夹（文件夹取其下所有已提交文件的最新时间）。
+    如果不在 Git 仓库中，返回 None。
+    """
+    try:
+        repo_root = subprocess.check_output(
+            ["git", "rev-parse", "--show-toplevel"],
+            cwd=base_dir,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+        ).strip()
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        return None
+
+    repo_root = os.path.normpath(repo_root)
+    commit_times = {}
+
+    try:
+        # 一次遍历 git 历史（从新到旧），避免对每个文件单独调用 git log
+        # 使用 -c core.quotepath=false 防止中文路径被转义
+        output = subprocess.check_output(
+            ["git", "-c", "core.quotepath=false", "log", "--format=%x00%ct", "--name-only"],
+            cwd=repo_root,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+        )
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        return None
+
+    current_ts = None
+    for line in output.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith("\x00"):
+            try:
+                current_ts = int(line[1:])
+            except ValueError:
+                current_ts = None
+            continue
+
+        if current_ts is None:
+            continue
+
+        abs_path = os.path.normpath(os.path.join(repo_root, line))
+        # git log 按时间倒序输出，第一次记录到的即最新提交时间
+        if abs_path not in commit_times:
+            commit_times[abs_path] = current_ts
+
+        # 向上传播更新时间到所有父目录
+        parent = os.path.dirname(abs_path)
+        while parent.startswith(repo_root) and parent != repo_root:
+            if parent not in commit_times:
+                commit_times[parent] = current_ts
+            parent = os.path.dirname(parent)
+
+    return commit_times
+
+def get_mtime(path, git_times):
+    if git_times is not None:
+        norm_path = os.path.normpath(os.path.abspath(path))
+        if norm_path in git_times:
+            return git_times[norm_path]
+    # 非 Git 仓库，或文件尚未提交（untracked）时回退到文件系统修改时间
+    return os.path.getmtime(path)
+
 def get_readable_size(size_in_bytes):
     if size_in_bytes >= 1024 * 1024:
         return f"{size_in_bytes / (1024 * 1024):.2f} MiB"
@@ -333,11 +405,14 @@ def make_breadcrumbs(rel_path):
     return '<span class="separator">/</span>'.join(html_snippets) + '<span class="separator">/</span>'
 
 def generate_repo_indexes(base_dir):
+    base_dir = os.path.abspath(base_dir)
+    git_times = get_git_commit_times(base_dir)
+
     for root, dirs, files in os.walk(base_dir):
         dirs[:] = [d for d in dirs if not d.startswith('.')]
 
         rel_path = os.path.relpath(root, base_dir)
-        display_path = "/" if rel_path == "." else f"/{rel_path}/"
+        display_path = "/" if rel_path == "." else f"/{rel_path.replace(os.sep, '/')}/"
         
         breadcrumbs_html = make_breadcrumbs(rel_path)
         
@@ -349,7 +424,7 @@ def generate_repo_indexes(base_dir):
         
         for d in sorted(dirs):
             dir_path = os.path.join(root, d)
-            mtime_obj = os.path.getmtime(dir_path)
+            mtime_obj = get_mtime(dir_path, git_times)
             mtime_str = datetime.fromtimestamp(mtime_obj).strftime('%Y-%m-%d %H:%M')
             quoted_name = urllib.parse.quote(d)
             rows.append(
@@ -365,7 +440,7 @@ def generate_repo_indexes(base_dir):
                 continue
                 
             file_path = os.path.join(root, f)
-            mtime_obj = os.path.getmtime(file_path)
+            mtime_obj = get_mtime(file_path, git_times)
             mtime_str = datetime.fromtimestamp(mtime_obj).strftime('%Y-%m-%d %H:%M')
             size_bytes = os.path.getsize(file_path)
             size_str = get_readable_size(size_bytes)
